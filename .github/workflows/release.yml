@@ -64,10 +64,49 @@ jobs:
             exit 1
           fi
 
-  release:
-    name: Build and release
+  # npm packages run only in this job, and it can't write to the repository, sign,
+  # or publish. A hijacked dev dependency never gets the publish job's permissions.
+  build:
+    name: Build main.js
     needs: check
     if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Build plugin
+        run: npm run build
+
+      - name: Hand main.js to the publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin
+          path: main.js
+          if-no-files-found: error
+          # Without this, re-running the workflow can fail on the earlier attempt's upload.
+          overwrite: true
+
+  # Never run npm or anything from node_modules here. Only main.js comes from the
+  # build; the manifest and release notes come from a fresh checkout.
+  publish:
+    name: Attest and publish
+    needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -93,31 +132,20 @@ jobs:
           fi
           cat "$RUNNER_TEMP/notes.md"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Download main.js
+        uses: actions/download-artifact@v8
         with:
-          node-version: 22
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Test
-        run: npm test
-
-      - name: Build plugin
-        run: npm run build
+          name: plugin
+          path: ${{ runner.temp }}/plugin
 
       - name: Attest main.js
         uses: actions/attest@v4
         with:
-          subject-path: main.js
+          subject-path: ${{ runner.temp }}/plugin/main.js
 
       # Creating the release also creates the tag, on the commit that was built.
       # It runs last so a failed check never leaves a tag behind.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" main.js manifest.json
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/plugin/main.js" manifest.json
